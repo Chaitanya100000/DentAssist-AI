@@ -1,6 +1,6 @@
 //******* FIRST MESSAGE 👇 *******//
 
-// Hi there! This is Riley, your dental assistant from DentWise. I'm here to help you with all your dental needs. I can provide information about our service prices, give you immediate tips for dental pain or concerns, help you understand different treatment options, and share oral health prevention advice. What can I help you with today?
+// Hi there! This is Riley, your dental assistant from DentAssist. I'm here to help you with all your dental needs. I can provide information about our service prices, give you immediate tips for dental pain or concerns, help you understand different treatment options, and share oral health prevention advice. What can I help you with today?
 
 //******* SYSTEM PROMPT 👇 *******//
 
