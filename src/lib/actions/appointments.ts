@@ -1,13 +1,14 @@
 "use server";
 
-import { auth } from "@clerk/nextjs/server";
+import { auth, currentUser } from "@clerk/nextjs/server";
 import { prisma } from "../prisma";
 import { AppointmentStatus } from "@prisma/client";
 
 function transformAppointment(appointment: any) {
   return {
     ...appointment,
-    patientName: `${appointment.user.firstName || ""} ${appointment.user.lastName || ""}`.trim(),
+    patientName:
+      `${appointment.user.firstName || ""} ${appointment.user.lastName || ""}`.trim(),
     patientEmail: appointment.user.email,
     doctorName: appointment.doctor.name,
     doctorImageUrl: appointment.doctor.imageUrl || "",
@@ -15,8 +16,44 @@ function transformAppointment(appointment: any) {
   };
 }
 
+async function getAuthenticatedUser() {
+  const { userId } = await auth();
+
+  if (!userId) {
+    throw new Error("You must be authenticated");
+  }
+
+  const user = await prisma.user.findUnique({
+    where: { clerkId: userId },
+  });
+
+  if (!user) {
+    throw new Error(
+      "User not found. Please ensure your account is properly set up.",
+    );
+  }
+
+  return user;
+}
+
+async function requireAdmin() {
+  const user = await currentUser();
+
+  if (!user) {
+    throw new Error("Unauthorized");
+  }
+
+  if (user.publicMetadata.role !== "admin") {
+    throw new Error("Access denied. Admin only.");
+  }
+
+  return user;
+}
+
 export async function getAppointments() {
   try {
+    await requireAdmin();
+
     const appointments = await prisma.appointment.findMany({
       include: {
         user: {
@@ -26,33 +63,43 @@ export async function getAppointments() {
             email: true,
           },
         },
-        doctor: { select: { name: true, imageUrl: true } },
+        doctor: {
+          select: {
+            name: true,
+            imageUrl: true,
+          },
+        },
       },
       orderBy: { createdAt: "desc" },
     });
 
     return appointments.map(transformAppointment);
   } catch (error) {
-    console.log("Error fetching appointments:", error);
-    throw new Error("Failed to fetch appointments");
+    console.error("Error fetching appointments:", error);
+    throw error;
   }
 }
 
 export async function getUserAppointments() {
   try {
-    // get authenticated user from Clerk
-    const { userId } = await auth();
-    if (!userId) throw new Error("You must be logged in to view appointments");
-
-    // find user by clerkId from authenticated session
-    const user = await prisma.user.findUnique({ where: { clerkId: userId } });
-    if (!user) throw new Error("User not found. Please ensure your account is properly set up.");
+    const user = await getAuthenticatedUser();
 
     const appointments = await prisma.appointment.findMany({
       where: { userId: user.id },
       include: {
-        user: { select: { firstName: true, lastName: true, email: true } },
-        doctor: { select: { name: true, imageUrl: true } },
+        user: {
+          select: {
+            firstName: true,
+            lastName: true,
+            email: true,
+          },
+        },
+        doctor: {
+          select: {
+            name: true,
+            imageUrl: true,
+          },
+        },
       },
       orderBy: [{ date: "asc" }, { time: "asc" }],
     });
@@ -60,24 +107,21 @@ export async function getUserAppointments() {
     return appointments.map(transformAppointment);
   } catch (error) {
     console.error("Error fetching user appointments:", error);
-    throw new Error("Failed to fetch user appointments");
+    throw error;
   }
 }
 
 export async function getUserAppointmentStats() {
   try {
-    const { userId } = await auth();
-    if (!userId) throw new Error("You must be authenticated ");
+    const user = await getAuthenticatedUser();
 
-    const user = await prisma.user.findUnique({ where: { clerkId: userId } });
-
-    if (!user) throw new Error("User not found. Please ensure your account is properly set up.");
-
-    // these calls will run in parallel, instead of waiting each other
     const [totalCount, completedCount] = await Promise.all([
       prisma.appointment.count({
-        where: { userId: user.id },
+        where: {
+          userId: user.id,
+        },
       }),
+
       prisma.appointment.count({
         where: {
           userId: user.id,
@@ -92,27 +136,43 @@ export async function getUserAppointmentStats() {
     };
   } catch (error) {
     console.error("Error fetching user appointment stats:", error);
-    return { totalAppointments: 0, completedAppointments: 0 };
+    throw error;
   }
 }
 
 export async function getBookedTimeSlots(doctorId: string, date: string) {
   try {
+    await getAuthenticatedUser();
+
+    const startDate = new Date(`${date}T00:00:00.000Z`);
+
+    if (isNaN(startDate.getTime())) {
+      throw new Error("Invalid appointment date");
+    }
+
+    const endDate = new Date(startDate);
+    endDate.setUTCDate(endDate.getUTCDate() + 1);
+
     const appointments = await prisma.appointment.findMany({
       where: {
         doctorId,
-        date: new Date(date),
+        date: {
+          gte: startDate,
+          lt: endDate,
+        },
         status: {
-          in: ["CONFIRMED", "COMPLETED"], // consider both confirmed and completed appointments as blocking
+          in: ["CONFIRMED", "COMPLETED"],
         },
       },
-      select: { time: true },
+      select: {
+        time: true,
+      },
     });
 
     return appointments.map((appointment) => appointment.time);
   } catch (error) {
     console.error("Error fetching booked time slots:", error);
-    return []; // return empty array if there's an error
+    throw error;
   }
 }
 
@@ -125,21 +185,38 @@ interface BookAppointmentInput {
 
 export async function bookAppointment(input: BookAppointmentInput) {
   try {
-    const { userId } = await auth();
-    if (!userId) throw new Error("You must be logged in to book an appointment");
+    const user = await getAuthenticatedUser();
 
     if (!input.doctorId || !input.date || !input.time) {
       throw new Error("Doctor, date, and time are required");
     }
 
-    const user = await prisma.user.findUnique({ where: { clerkId: userId } });
-    if (!user) throw new Error("User not found. Please ensure your account is properly set up.");
+    const appointmentDate = new Date(input.date);
+
+    if (isNaN(appointmentDate.getTime())) {
+      throw new Error("Invalid appointment date");
+    }
+
+    const existingAppointment = await prisma.appointment.findFirst({
+      where: {
+        doctorId: input.doctorId,
+        date: appointmentDate,
+        time: input.time,
+        status: {
+          in: ["CONFIRMED", "COMPLETED"],
+        },
+      },
+    });
+
+    if (existingAppointment) {
+      throw new Error("This time slot is already booked");
+    }
 
     const appointment = await prisma.appointment.create({
       data: {
         userId: user.id,
         doctorId: input.doctorId,
-        date: new Date(input.date),
+        date: appointmentDate,
         time: input.time,
         reason: input.reason || "General consultation",
         status: "CONFIRMED",
@@ -152,27 +229,41 @@ export async function bookAppointment(input: BookAppointmentInput) {
             email: true,
           },
         },
-        doctor: { select: { name: true, imageUrl: true } },
+        doctor: {
+          select: {
+            name: true,
+            imageUrl: true,
+          },
+        },
       },
     });
 
     return transformAppointment(appointment);
   } catch (error) {
     console.error("Error booking appointment:", error);
-    throw new Error("Failed to book appointment. Please try again later.");
+    throw error;
   }
 }
 
-export async function updateAppointmentStatus(input: { id: string; status: AppointmentStatus }) {
+export async function updateAppointmentStatus(input: {
+  id: string;
+  status: AppointmentStatus;
+}) {
   try {
+    await requireAdmin();
+
     const appointment = await prisma.appointment.update({
-      where: { id: input.id },
-      data: { status: input.status },
+      where: {
+        id: input.id,
+      },
+      data: {
+        status: input.status,
+      },
     });
 
     return appointment;
   } catch (error) {
     console.error("Error updating appointment:", error);
-    throw new Error("Failed to update appointment");
+    throw error;
   }
 }

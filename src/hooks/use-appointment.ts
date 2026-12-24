@@ -23,6 +23,7 @@ export function useBookedTimeSlots(doctorId: string, date: string) {
     queryKey: ["getBookedTimeSlots"],
     queryFn: () => getBookedTimeSlots(doctorId!, date),
     enabled: !!doctorId && !!date, // only run query if both doctorId and date are provided
+    staleTime: 0,
   });
 }
 
